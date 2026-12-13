@@ -1,4 +1,4 @@
-# olympia
+# RAG Chunker
 
 Upload a document, get back clean markdown and heading-aware chunks ready for embedding (RAG).
 Every conversion is stored in Postgres, so the same file uploaded again is answered from the database.
