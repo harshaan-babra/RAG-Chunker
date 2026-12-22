@@ -63,11 +63,12 @@ async fn upload(State(pool): State<PgPool>, mut multipart: Multipart) -> Result<
         let content_type = field.content_type().map(str::to_string);
         let data = field.bytes().await?;
 
-        // Same bytes were processed before: hand back the stored result.
+        // Same bytes were converted the same way before: hand back the stored result.
         let hash = Sha256::digest(&data);
+        let ext = convert::extension(&filename);
         let budget = *chunk::MAX_TOKENS as i32;
         // Hits answer with the caller's own filename: the first uploader's name and id stay private.
-        if let Some(stored) = store::find(&pool, &hash).await? {
+        if let Some(stored) = store::find(&pool, &hash, &ext).await? {
             let id = stored.id;
             if stored.chunk_tokens == Some(budget) {
                 info!(%id, filename, "duplicate upload, returning stored result");
@@ -145,5 +146,19 @@ mod tests {
         assert_eq!(budget, Some(*chunk::MAX_TOKENS as i32));
 
         assert!(matches!(post(&pool, None, md).await, Err(AppError::MissingFile)));
+    }
+    #[sqlx::test]
+    async fn same_bytes_with_another_extension_convert_again(pool: PgPool) {
+        let text = "# Guide\n\nStep one.\n";
+        // As .txt every line stays literal text, so there is no heading.
+        let txt = post(&pool, Some("notes.txt"), text).await.unwrap();
+        assert_eq!(txt["chunks"][0]["heading_path"], json!([]));
+        // As .md the same bytes must go through the markdown path, not reuse the .txt result.
+        let md = post(&pool, Some("notes.MD"), text).await.unwrap();
+        assert_eq!(md["chunks"], json!([{ "heading_path": ["Guide"], "content": "Step one." }]));
+        assert_eq!(rows(&pool).await, 2);
+        // The extension is matched case-insensitively, like the converter picks it.
+        post(&pool, Some("again.md"), text).await.unwrap();
+        assert_eq!(rows(&pool).await, 2);
     }
 }

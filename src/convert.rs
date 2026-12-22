@@ -50,14 +50,19 @@ impl From<String> for Converted {
 /// headers often hold the page's only `<h1>`.
 const HTML_SKIP: [&str; 7] = ["head", "script", "style", "noscript", "template", "nav", "footer"];
 
-/// Converts an uploaded file to markdown, picking the converter by file extension.
-#[instrument(skip(data), fields(bytes = data.len()))]
-pub async fn to_markdown(filename: &str, data: &[u8]) -> Result<Converted, ConvertError> {
-    let ext = std::path::Path::new(filename)
+/// The lowercased extension that picks a file's converter; empty when there is none.
+pub fn extension(filename: &str) -> String {
+    std::path::Path::new(filename)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+/// Converts an uploaded file to markdown, picking the converter by file extension.
+#[instrument(skip(data), fields(bytes = data.len()))]
+pub async fn to_markdown(filename: &str, data: &[u8]) -> Result<Converted, ConvertError> {
+    let ext = extension(filename);
     debug!(ext, "picked converter");
 
     Ok(match ext.as_str() {
