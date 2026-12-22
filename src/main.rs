@@ -2,6 +2,7 @@ mod chunk;
 mod convert;
 mod error;
 mod pdf;
+mod process;
 mod store;
 
 use axum::{
