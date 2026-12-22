@@ -90,9 +90,13 @@ cargo run --release
 ## Testing
 
 ```sh
-cargo test                  # unit tests
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres cargo test
 ./samples/send_all.sh       # uploads every file in samples/ to a running server
 ```
+
+The upload handler's tests run against Postgres: each one gets a fresh, migrated database, which sqlx
+cleans up later, so the user in `DATABASE_URL` needs permission to create databases.
+`docker compose up postgres` gives you one.
 
 `send_all.sh` takes an optional base URL and folder, prints status, chunk count and time per file,
 saves each response to `samples/out/`, and exits non-zero if any upload failed. It needs `jq`.

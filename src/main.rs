@@ -94,3 +94,56 @@ async fn upload(State(pool): State<PgPool>, mut multipart: Multipart) -> Result<
 fn respond(filename: &str, metadata: Option<Value>, markdown: String, chunks: Value) -> Json<Value> {
     Json(json!({ "filename": filename, "metadata": metadata, "markdown": markdown, "chunks": chunks }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, extract::FromRequest, http::Request};
+
+    /// Posts one multipart field to the handler; `filename: None` sends a plain form field.
+    async fn post(pool: &PgPool, filename: Option<&str>, body: &str) -> Result<Value, AppError> {
+        let disposition = match filename {
+            Some(f) => format!("form-data; name=\"file\"; filename=\"{f}\""),
+            None => "form-data; name=\"note\"".to_string(),
+        };
+        let body = format!("--X\r\nContent-Disposition: {disposition}\r\n\r\n{body}\r\n--X--\r\n");
+        let request = Request::post("/documents")
+            .header("content-type", "multipart/form-data; boundary=X")
+            .body(Body::from(body))
+            .unwrap();
+        let multipart = Multipart::from_request(request, &()).await.unwrap();
+        upload(State(pool.clone()), multipart).await.map(|Json(v)| v)
+    }
+
+    async fn rows(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM documents").fetch_one(pool).await.unwrap()
+    }
+
+    #[sqlx::test]
+    async fn converts_once_then_serves_stored_result(pool: PgPool) {
+        let md = "# Guide\n\nStep one.\n";
+        let first = post(&pool, Some("a.md"), md).await.unwrap();
+        assert_eq!(first["filename"], "a.md");
+        assert_eq!(first["chunks"], json!([{ "heading_path": ["Guide"], "content": "Step one." }]));
+        assert_eq!(rows(&pool).await, 1);
+
+        // Same bytes under another name: the stored row is returned as-is (the marker proves
+        // nothing was re-chunked), with the caller's filename.
+        sqlx::query(r#"UPDATE documents SET chunks = '["stored"]'"#).execute(&pool).await.unwrap();
+        let second = post(&pool, Some("b.md"), md).await.unwrap();
+        assert_eq!(second["filename"], "b.md");
+        assert_eq!(second["chunks"], json!(["stored"]));
+        assert_eq!(rows(&pool).await, 1);
+
+        // Chunks cut with another budget are re-cut from the stored markdown and the budget recorded.
+        sqlx::query("UPDATE documents SET chunk_tokens = NULL").execute(&pool).await.unwrap();
+        let third = post(&pool, Some("c.md"), md).await.unwrap();
+        assert_eq!(third["chunks"], first["chunks"]);
+        let (chunks, budget): (Value, Option<i32>) =
+            sqlx::query_as("SELECT chunks, chunk_tokens FROM documents").fetch_one(&pool).await.unwrap();
+        assert_eq!(chunks, first["chunks"]);
+        assert_eq!(budget, Some(*chunk::MAX_TOKENS as i32));
+
+        assert!(matches!(post(&pool, None, md).await, Err(AppError::MissingFile)));
+    }
+}
