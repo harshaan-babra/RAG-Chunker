@@ -1,7 +1,7 @@
 use serde_json::Value;
 use tracing::{debug, info, instrument, warn};
 
-use crate::process::{run, temp_path};
+use crate::process::{TempDir, run};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConvertError {
@@ -146,14 +146,10 @@ pub async fn warm_up() {
 async fn warm_pandoc() -> Result<(), ConvertError> {
     let csv = b"a,b\n1,2\n";
     to_markdown("warm-up.csv", csv).await?;
-    let path = temp_path(".docx");
-    let made = run("pandoc", &["-f", "csv", "-t", "docx", "-o", &path.to_string_lossy()], csv).await;
-    let docx = match made {
-        Ok(_) => tokio::fs::read(&path).await.map_err(ConvertError::from),
-        Err(err) => Err(err),
-    };
-    let _ = tokio::fs::remove_file(&path).await;
-    pandoc("docx", &docx?).await.map(drop)
+    let dir = TempDir::new().await?;
+    let path = dir.path().join("warm-up.docx");
+    run("pandoc", &["-f", "csv", "-t", "docx", "-o", &path.to_string_lossy()], csv).await?;
+    pandoc("docx", &tokio::fs::read(&path).await?).await.map(drop)
 }
 
 /// UTF-8, or UTF-16 with a BOM, as-is; any other bytes are read as Windows-1252.
@@ -210,13 +206,13 @@ fn split_frontmatter(md: &str) -> (Option<Value>, &str) {
 
 async fn pdf(data: &[u8]) -> Result<String, ConvertError> {
     // pdftohtml cannot read stdin, so the upload goes through a temp file.
-    let path = temp_path(".pdf");
+    let dir = TempDir::new().await?;
+    let path = dir.path().join("in.pdf");
     tokio::fs::write(&path, data).await?;
-    let file = path.to_string_lossy();
-    let xml = run("pdftohtml", &["-xml", "-i", "-stdout", &file], &[]).await;
-    let _ = tokio::fs::remove_file(&path).await;
+    let xml = run("pdftohtml", &["-xml", "-i", "-stdout", &path.to_string_lossy()], &[]).await?;
+    drop(dir);
 
-    let markdown = crate::pdf::layout_to_markdown(&xml?);
+    let markdown = crate::pdf::layout_to_markdown(&xml);
     if markdown.is_empty() {
         return Err(ConvertError::NoText);
     }
@@ -225,16 +221,10 @@ async fn pdf(data: &[u8]) -> Result<String, ConvertError> {
 
 /// Converts a .doc/.xls/.ppt to `target` (docx/xlsx/pptx) with headless LibreOffice.
 async fn office(ext: &str, target: &str, data: &[u8]) -> Result<Vec<u8>, ConvertError> {
-    let dir = temp_path("");
-    tokio::fs::create_dir(&dir).await?;
+    let tmp = TempDir::new().await?;
+    let dir = tmp.path();
     let input = dir.join(format!("in.{ext}"));
-    let result = convert_office(&dir, &input, target, data).await;
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    result
-}
-
-async fn convert_office(dir: &std::path::Path, input: &std::path::Path, target: &str, data: &[u8]) -> Result<Vec<u8>, ConvertError> {
-    tokio::fs::write(input, data).await?;
+    tokio::fs::write(&input, data).await?;
     // Own profile per run: soffice locks its profile, so concurrent runs sharing one would fail.
     let profile = format!("-env:UserInstallation=file://{}", dir.join("profile").display());
     let (outdir, file) = (dir.to_string_lossy(), input.to_string_lossy());
