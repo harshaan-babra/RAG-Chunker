@@ -2,6 +2,7 @@ mod chunk;
 mod convert;
 mod error;
 mod pdf;
+mod store;
 
 use axum::{
     Json, Router,
@@ -14,12 +15,8 @@ use sqlx::{PgPool, postgres::PgConnectOptions};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::{Level, info, instrument};
 use tracing_subscriber::EnvFilter;
-use uuid::Uuid;
 
 use error::AppError;
-
-/// A stored conversion: id, metadata, markdown, chunks, and the chunk budget they were cut with.
-type Stored = (Uuid, Option<Value>, String, Value, Option<i32>);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -66,59 +63,31 @@ async fn upload(State(pool): State<PgPool>, mut multipart: Multipart) -> Result<
         let data = field.bytes().await?;
 
         // Same bytes were processed before: hand back the stored result.
-        let hash = Sha256::digest(&data).to_vec();
+        let hash = Sha256::digest(&data);
         let budget = *chunk::MAX_TOKENS as i32;
         // Hits answer with the caller's own filename: the first uploader's name and id stay private.
-        if let Some((id, metadata, markdown, chunks, stored_budget)) = by_hash(&pool, &hash).await? {
-            if stored_budget == Some(budget) {
+        if let Some(stored) = store::find(&pool, &hash).await? {
+            let id = stored.id;
+            if stored.chunk_tokens == Some(budget) {
                 info!(%id, filename, "duplicate upload, returning stored result");
-                return Ok(respond(&filename, metadata, markdown, chunks));
+                return Ok(respond(&filename, stored.metadata, stored.markdown, stored.chunks));
             }
             // Chunk budget changed since: re-chunk the stored markdown, still skipping conversion.
-            let chunks = chunk::chunk(&markdown);
-            sqlx::query("UPDATE documents SET chunks = $1, chunk_tokens = $2 WHERE id = $3")
-                .bind(sqlx::types::Json(&chunks))
-                .bind(budget)
-                .bind(id)
-                .execute(&pool)
-                .await?;
+            let chunks = chunk::chunk(&stored.markdown);
+            store::update_chunks(&pool, id, &chunks, budget).await?;
             info!(%id, filename, chunks = chunks.len(), "duplicate upload, re-chunked stored markdown");
-            return Ok(respond(&filename, metadata, markdown, json!(chunks)));
+            return Ok(respond(&filename, stored.metadata, stored.markdown, json!(chunks)));
         }
 
-        let convert::Converted { markdown, metadata } = convert::to_markdown(&filename, &data).await?;
-        let chunks = chunk::chunk(&markdown);
-
-        // A concurrent upload of the same file may have won the race; then this result is not stored.
-        let inserted: Option<(Uuid,)> = sqlx::query_as(
-            "INSERT INTO documents (filename, content_type, data, markdown, chunks, metadata, chunk_tokens)
-             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (sha256) DO NOTHING RETURNING id",
-        )
-        .bind(&filename)
-        .bind(&content_type)
-        .bind(&data[..])
-        .bind(&markdown)
-        .bind(sqlx::types::Json(&chunks))
-        .bind(metadata.as_ref().map(sqlx::types::Json))
-        .bind(budget)
-        .fetch_optional(&pool)
-        .await?;
-
-        match inserted {
-            Some((id,)) => info!(%id, filename, bytes = data.len(), chunks = chunks.len(), "document stored"),
+        let converted = convert::to_markdown(&filename, &data).await?;
+        let chunks = chunk::chunk(&converted.markdown);
+        match store::insert(&pool, &filename, content_type.as_deref(), &data, &converted, &chunks, budget).await? {
+            Some(id) => info!(%id, filename, bytes = data.len(), chunks = chunks.len(), "document stored"),
             None => info!(filename, "concurrent duplicate upload, result not stored"),
         }
-        return Ok(respond(&filename, metadata, markdown, json!(chunks)));
+        return Ok(respond(&filename, converted.metadata, converted.markdown, json!(chunks)));
     }
     Err(AppError::MissingFile)
-}
-
-/// The stored conversion of these bytes, if any.
-async fn by_hash(pool: &PgPool, hash: &[u8]) -> Result<Option<Stored>, sqlx::Error> {
-    sqlx::query_as("SELECT id, metadata, markdown, chunks, chunk_tokens FROM documents WHERE sha256 = $1")
-        .bind(hash)
-        .fetch_optional(pool)
-        .await
 }
 
 fn respond(filename: &str, metadata: Option<Value>, markdown: String, chunks: Value) -> Json<Value> {
