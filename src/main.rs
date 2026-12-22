@@ -161,4 +161,15 @@ mod tests {
         post(&pool, Some("again.md"), text).await.unwrap();
         assert_eq!(rows(&pool).await, 2);
     }
+    #[sqlx::test]
+    async fn nul_characters_are_dropped_not_a_server_error(pool: PgPool) {
+        // Postgres text and jsonb reject U+0000; UTF-16 text without a BOM is full of them.
+        let txt = post(&pool, Some("a.txt"), "Step\0 one").await.unwrap();
+        assert_eq!(txt["markdown"], "Step one");
+        // A YAML "\0" escape puts one in the metadata, which goes to jsonb.
+        let md = post(&pool, Some("a.md"), "---\ntitle: \"a\\0b\"\n---\nbody\0\n").await.unwrap();
+        assert_eq!(md["metadata"], json!({ "title": "ab" }));
+        assert_eq!(md["markdown"], "body\n");
+        assert_eq!(rows(&pool).await, 2);
+    }
 }

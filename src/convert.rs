@@ -65,7 +65,7 @@ pub async fn to_markdown(filename: &str, data: &[u8]) -> Result<Converted, Conve
     let ext = extension(filename);
     debug!(ext, "picked converter");
 
-    Ok(match ext.as_str() {
+    let mut converted: Converted = match ext.as_str() {
         "md" | "markdown" => {
             let text = decode_text(data);
             let (metadata, body) = split_frontmatter(&text);
@@ -91,7 +91,32 @@ pub async fn to_markdown(filename: &str, data: &[u8]) -> Result<Converted, Conve
         "tex" | "latex" => pandoc("latex", decode_text(data).as_bytes()).await?.into(),
         "" => return Err(ConvertError::NoExtension),
         other => return Err(ConvertError::Unsupported(other.to_string())),
-    })
+    };
+    // Postgres text and jsonb cannot hold U+0000 (UTF-16 without a BOM is full of them).
+    converted.markdown.retain(|c| c != '\0');
+    if let Some(metadata) = &mut converted.metadata {
+        strip_nul(metadata);
+    }
+    Ok(converted)
+}
+
+/// Removes U+0000 from every string and key; a YAML "\0" escape can put one there.
+fn strip_nul(value: &mut Value) {
+    match value {
+        Value::String(s) => s.retain(|c| c != '\0'),
+        Value::Array(items) => items.iter_mut().for_each(strip_nul),
+        Value::Object(map) => {
+            *map = std::mem::take(map)
+                .into_iter()
+                .map(|(mut key, mut v)| {
+                    key.retain(|c| c != '\0');
+                    strip_nul(&mut v);
+                    (key, v)
+                })
+                .collect();
+        }
+        _ => {}
+    }
 }
 
 /// Runs each external converter once so its first real use isn't slowed by process and
