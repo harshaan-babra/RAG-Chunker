@@ -1,4 +1,5 @@
-//! Conversions stored in Postgres, keyed by the SHA-256 of the uploaded bytes.
+//! Conversions stored in Postgres, keyed by the SHA-256 of the uploaded bytes and the
+//! extension, which picks the converter and so shapes the output.
 
 use serde_json::Value;
 use sqlx::{PgPool, types::Json};
@@ -18,10 +19,11 @@ pub struct Stored {
     pub chunk_tokens: Option<i32>,
 }
 
-/// The stored conversion of these bytes, if any.
-pub async fn find(pool: &PgPool, sha256: &[u8]) -> Result<Option<Stored>, sqlx::Error> {
-    sqlx::query_as("SELECT id, metadata, markdown, chunks, chunk_tokens FROM documents WHERE sha256 = $1")
+/// The stored conversion of these bytes under this extension, if any.
+pub async fn find(pool: &PgPool, sha256: &[u8], ext: &str) -> Result<Option<Stored>, sqlx::Error> {
+    sqlx::query_as("SELECT id, metadata, markdown, chunks, chunk_tokens FROM documents WHERE sha256 = $1 AND ext = $2")
         .bind(sha256)
+        .bind(ext)
         .fetch_optional(pool)
         .await
 }
@@ -37,7 +39,8 @@ pub async fn update_chunks(pool: &PgPool, id: Uuid, chunks: &[Chunk], budget: i3
         .map(drop)
 }
 
-/// Stores a new conversion. Returns None when a concurrent upload of the same bytes won the race.
+/// Stores a new conversion. Returns None when a concurrent upload of the same bytes and
+/// extension won the race.
 pub async fn insert(
     pool: &PgPool,
     filename: &str,
@@ -48,10 +51,11 @@ pub async fn insert(
     budget: i32,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO documents (filename, content_type, data, markdown, chunks, metadata, chunk_tokens)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (sha256) DO NOTHING RETURNING id",
+        "INSERT INTO documents (filename, ext, content_type, data, markdown, chunks, metadata, chunk_tokens)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (sha256, ext) DO NOTHING RETURNING id",
     )
     .bind(filename)
+    .bind(crate::convert::extension(filename))
     .bind(content_type)
     .bind(data)
     .bind(&converted.markdown)

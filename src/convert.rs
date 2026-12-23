@@ -1,7 +1,7 @@
 use serde_json::Value;
 use tracing::{debug, info, instrument, warn};
 
-use crate::process::{run, temp_path};
+use crate::process::{TempDir, run};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConvertError {
@@ -50,17 +50,22 @@ impl From<String> for Converted {
 /// headers often hold the page's only `<h1>`.
 const HTML_SKIP: [&str; 7] = ["head", "script", "style", "noscript", "template", "nav", "footer"];
 
-/// Converts an uploaded file to markdown, picking the converter by file extension.
-#[instrument(skip(data), fields(bytes = data.len()))]
-pub async fn to_markdown(filename: &str, data: &[u8]) -> Result<Converted, ConvertError> {
-    let ext = std::path::Path::new(filename)
+/// The lowercased extension that picks a file's converter; empty when there is none.
+pub fn extension(filename: &str) -> String {
+    std::path::Path::new(filename)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+/// Converts an uploaded file to markdown, picking the converter by file extension.
+#[instrument(skip(data), fields(bytes = data.len()))]
+pub async fn to_markdown(filename: &str, data: &[u8]) -> Result<Converted, ConvertError> {
+    let ext = extension(filename);
     debug!(ext, "picked converter");
 
-    Ok(match ext.as_str() {
+    let mut converted: Converted = match ext.as_str() {
         "md" | "markdown" => {
             let text = decode_text(data);
             let (metadata, body) = split_frontmatter(&text);
@@ -86,7 +91,32 @@ pub async fn to_markdown(filename: &str, data: &[u8]) -> Result<Converted, Conve
         "tex" | "latex" => pandoc("latex", decode_text(data).as_bytes()).await?.into(),
         "" => return Err(ConvertError::NoExtension),
         other => return Err(ConvertError::Unsupported(other.to_string())),
-    })
+    };
+    // Postgres text and jsonb cannot hold U+0000 (UTF-16 without a BOM is full of them).
+    converted.markdown.retain(|c| c != '\0');
+    if let Some(metadata) = &mut converted.metadata {
+        strip_nul(metadata);
+    }
+    Ok(converted)
+}
+
+/// Removes U+0000 from every string and key; a YAML "\0" escape can put one there.
+fn strip_nul(value: &mut Value) {
+    match value {
+        Value::String(s) => s.retain(|c| c != '\0'),
+        Value::Array(items) => items.iter_mut().for_each(strip_nul),
+        Value::Object(map) => {
+            *map = std::mem::take(map)
+                .into_iter()
+                .map(|(mut key, mut v)| {
+                    key.retain(|c| c != '\0');
+                    strip_nul(&mut v);
+                    (key, v)
+                })
+                .collect();
+        }
+        _ => {}
+    }
 }
 
 /// Runs each external converter once so its first real use isn't slowed by process and
@@ -116,14 +146,10 @@ pub async fn warm_up() {
 async fn warm_pandoc() -> Result<(), ConvertError> {
     let csv = b"a,b\n1,2\n";
     to_markdown("warm-up.csv", csv).await?;
-    let path = temp_path(".docx");
-    let made = run("pandoc", &["-f", "csv", "-t", "docx", "-o", &path.to_string_lossy()], csv).await;
-    let docx = match made {
-        Ok(_) => tokio::fs::read(&path).await.map_err(ConvertError::from),
-        Err(err) => Err(err),
-    };
-    let _ = tokio::fs::remove_file(&path).await;
-    pandoc("docx", &docx?).await.map(drop)
+    let dir = TempDir::new().await?;
+    let path = dir.path().join("warm-up.docx");
+    run("pandoc", &["-f", "csv", "-t", "docx", "-o", &path.to_string_lossy()], csv).await?;
+    pandoc("docx", &tokio::fs::read(&path).await?).await.map(drop)
 }
 
 /// UTF-8, or UTF-16 with a BOM, as-is; any other bytes are read as Windows-1252.
@@ -180,13 +206,13 @@ fn split_frontmatter(md: &str) -> (Option<Value>, &str) {
 
 async fn pdf(data: &[u8]) -> Result<String, ConvertError> {
     // pdftohtml cannot read stdin, so the upload goes through a temp file.
-    let path = temp_path(".pdf");
+    let dir = TempDir::new().await?;
+    let path = dir.path().join("in.pdf");
     tokio::fs::write(&path, data).await?;
-    let file = path.to_string_lossy();
-    let xml = run("pdftohtml", &["-xml", "-i", "-stdout", &file], &[]).await;
-    let _ = tokio::fs::remove_file(&path).await;
+    let xml = run("pdftohtml", &["-xml", "-i", "-stdout", &path.to_string_lossy()], &[]).await?;
+    drop(dir);
 
-    let markdown = crate::pdf::layout_to_markdown(&xml?);
+    let markdown = crate::pdf::layout_to_markdown(&xml);
     if markdown.is_empty() {
         return Err(ConvertError::NoText);
     }
@@ -195,16 +221,10 @@ async fn pdf(data: &[u8]) -> Result<String, ConvertError> {
 
 /// Converts a .doc/.xls/.ppt to `target` (docx/xlsx/pptx) with headless LibreOffice.
 async fn office(ext: &str, target: &str, data: &[u8]) -> Result<Vec<u8>, ConvertError> {
-    let dir = temp_path("");
-    tokio::fs::create_dir(&dir).await?;
+    let tmp = TempDir::new().await?;
+    let dir = tmp.path();
     let input = dir.join(format!("in.{ext}"));
-    let result = convert_office(&dir, &input, target, data).await;
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    result
-}
-
-async fn convert_office(dir: &std::path::Path, input: &std::path::Path, target: &str, data: &[u8]) -> Result<Vec<u8>, ConvertError> {
-    tokio::fs::write(input, data).await?;
+    tokio::fs::write(&input, data).await?;
     // Own profile per run: soffice locks its profile, so concurrent runs sharing one would fail.
     let profile = format!("-env:UserInstallation=file://{}", dir.join("profile").display());
     let (outdir, file) = (dir.to_string_lossy(), input.to_string_lossy());
